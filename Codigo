@@ -1,0 +1,1182 @@
+import tkinter as tk
+from tkinter import filedialog, scrolledtext, messagebox, ttk
+import threading
+import time
+import pandas as pd
+import requests
+import urllib.parse
+import hmac
+import hashlib
+from datetime import datetime, timezone
+import xml.etree.ElementTree as ET
+import logging
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+import re
+import unicodedata
+
+# ==========================================
+# CONFIGURACIÓN DE LOGGING
+# ==========================================
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler("app_true_beauty.log", encoding='utf-8'),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
+
+# ==========================================
+# FUNCIÓN AUXILIAR: snake_case a PascalCase
+# ==========================================
+def snake_to_pascal(snake_str):
+    components = snake_str.split('_')
+    return ''.join(x.capitalize() for x in components)
+
+# ==========================================
+# FUNCIÓN DE NORMALIZACIÓN (quita acentos)
+# ==========================================
+def normalizar_texto(texto):
+    texto = unicodedata.normalize('NFKD', texto).encode('ASCII', 'ignore').decode('utf-8')
+    return texto.lower()
+
+# ==========================================
+# MAPEO DE COLORES (palabras clave a opción por defecto)
+# ==========================================
+MAPEO_COLORES = {
+    'rosa': 'Beige',
+    'rosado': 'Beige',
+    'rosada': 'Beige',
+    'rositas': 'Beige',
+    'celeste': 'Azul claro',
+    'azul claro': 'Azul claro',
+    'azul oscuro': 'Azul denim',
+    'verde': 'Verde',  # si no existe, se usará primera opción
+    'rojo': 'Rojo',
+    'negro': 'Negro',
+    'blanco': 'Blanco',
+    'gris': 'Gris',
+    'gris claro': 'Gris',
+    'beige': 'Beige',
+    'marron': 'Marrón',
+    'cafe': 'Marrón',
+    'amarillo': 'Amarillo',
+    'naranja': 'Naranja',
+    'violeta': 'Violeta',
+    'morado': 'Morado',
+    'multicolor': 'Multicolor',
+}
+
+# ==========================================
+# BASE DE CONOCIMIENTO PARA ATRIBUTOS PROBLEMÁTICOS
+# ==========================================
+ATRIBUTOS_FALLBACK = {
+    'juego_de_mesa': ['Juego de mesa', 'Juego de cartas', 'Juego de tablero', 'Rompecabezas', 'Dados'],
+    'tipo_juego_mesa': ['Estrategia', 'Familiar', 'Party', 'Educativo', 'Infantil'],
+}
+
+def obtener_opciones_fallback(cat_id, tag_snake):
+    clave = (cat_id, tag_snake)
+    if clave in ATRIBUTOS_FALLBACK:
+        return ATRIBUTOS_FALLBACK[clave]
+    if tag_snake in ATRIBUTOS_FALLBACK:
+        return ATRIBUTOS_FALLBACK[tag_snake]
+    return None
+
+# ==========================================
+# CLASES PARA MANEJO DE API FALABELLA
+# ==========================================
+
+class FalabellaAPI:
+    """Cliente para la API de Falabella con manejo de reintentos y firmas."""
+    
+    def __init__(self, user_id, api_key, timeout=30, max_retries=3):
+        self.user_id = user_id
+        self.api_key = api_key
+        self.timeout = timeout
+        self.session = requests.Session()
+        self.cache_arbol_categorias = None
+        self.cache_hijos_por_padre = None
+        self.cache_info_categorias = {}
+        self.cache_hojas = []
+        
+        retry_strategy = Retry(
+            total=max_retries,
+            backoff_factor=1,
+            status_forcelist=[429, 500, 502, 503, 504],
+        )
+        adapter = HTTPAdapter(max_retries=retry_strategy)
+        self.session.mount("http://", adapter)
+        self.session.mount("https://", adapter)
+    
+    def _generar_firma(self, parametros):
+        parametros_ordenados = sorted(parametros.items())
+        string_a_firmar = urllib.parse.urlencode(parametros_ordenados, quote_via=urllib.parse.quote)
+        firma = hmac.new(
+            self.api_key.encode('utf-8'),
+            string_a_firmar.encode('utf-8'),
+            hashlib.sha256
+        ).hexdigest()
+        return "https://sellercenter-api.falabella.com/?" + string_a_firmar + "&Signature=" + firma
+    
+    # ========== Obtener y cachear el árbol de categorías ==========
+    def obtener_arbol_categorias(self):
+        """
+        Obtiene el árbol completo de categorías y construye:
+        - hijos_por_padre: dict {id_padre: [lista de hijos con {id, nombre}]}
+        - info_categorias: dict {id: {nombre, ruta}}
+        - hojas: lista de todas las categorías hoja con {id, ruta, ruta_norm, nombre_norm}
+        """
+        if self.cache_arbol_categorias is not None:
+            return self.cache_hijos_por_padre, self.cache_info_categorias, self.cache_hojas
+        
+        try:
+            params = {
+                "Action": "GetCategoryTree",
+                "Format": "XML",
+                "Timestamp": datetime.now(timezone.utc).isoformat(timespec='seconds'),
+                "UserID": self.user_id,
+                "Version": "1.0"
+            }
+            url = self._generar_firma(params)
+            respuesta = self.session.get(url, timeout=self.timeout)
+            respuesta.raise_for_status()
+            
+            root = ET.fromstring(respuesta.content)
+            cuerpo = root.find("Body") or root
+            
+            hijos_por_padre = {}
+            info_categorias = {}
+            hojas = []
+            
+            def procesar_nodo(nodo, padre_id=None, ruta_actual=[]):
+                cat_id_elem = nodo.find("CategoryId")
+                nombre_elem = nodo.find("Name")
+                if cat_id_elem is None or nombre_elem is None:
+                    return
+                cat_id = cat_id_elem.text.strip()
+                nombre = nombre_elem.text.strip()
+                ruta_nueva = ruta_actual + [nombre]
+                
+                info_categorias[cat_id] = {
+                    "nombre": nombre,
+                    "ruta": " > ".join(ruta_nueva)
+                }
+                
+                if padre_id is not None:
+                    hijos_por_padre.setdefault(padre_id, []).append({
+                        "id": cat_id,
+                        "nombre": nombre
+                    })
+                
+                subcats = nodo.find("SubCategories")
+                if subcats is not None and len(subcats) > 0:
+                    for subcat in subcats.findall("Category"):
+                        procesar_nodo(subcat, cat_id, ruta_nueva)
+                else:
+                    # Es una hoja
+                    ruta_completa = " > ".join(ruta_nueva)
+                    hojas.append({
+                        "id": cat_id,
+                        "ruta": ruta_completa,
+                        "ruta_norm": normalizar_texto(ruta_completa),
+                        "nombre_norm": normalizar_texto(nombre)
+                    })
+            
+            raiz = cuerpo.find(".//CategoryTree") or cuerpo.find(".//Categories") or cuerpo
+            procesar_nodo(raiz, None, [])
+            
+            logger.info(f"Árbol de categorías descargado: {len(info_categorias)} categorías totales, {len(hojas)} hojas")
+            self.cache_hijos_por_padre = hijos_por_padre
+            self.cache_info_categorias = info_categorias
+            self.cache_hojas = hojas
+            self.cache_arbol_categorias = True
+            return hijos_por_padre, info_categorias, hojas
+            
+        except Exception as e:
+            logger.error(f"Error obteniendo árbol de categorías: {e}")
+            return {}, [], []
+    
+    def obtener_categoria_sugerida(self, titulo_producto):
+        try:
+            params = {
+                "Action": "GetCategorySuggestion",
+                "Format": "XML",
+                "Name": titulo_producto,
+                "Timestamp": datetime.now(timezone.utc).isoformat(),
+                "UserID": self.user_id,
+                "Version": "1.0"
+            }
+            url = self._generar_firma(params)
+            respuesta = self.session.get(url, timeout=self.timeout)
+            respuesta.raise_for_status()
+            
+            logger.info(f"Respuesta de GetCategorySuggestion: {respuesta.text}")
+            
+            root = ET.fromstring(respuesta.content)
+            cuerpo = root.find("Body") or root
+            categoria_node = cuerpo.find(".//SuggestedCategory/CategoryId")
+            if categoria_node is not None:
+                return categoria_node.text.strip()
+            else:
+                logger.warning(f"No se encontró CategoryId en la respuesta para: {titulo_producto}")
+                return None
+        except Exception as e:
+            logger.error(f"Error en GetCategorySuggestion para '{titulo_producto}': {e}")
+            return None
+    
+    def obtener_reglas_categoria(self, cat_id):
+        try:
+            params = {
+                "Action": "GetCategoryAttributes",
+                "Format": "XML",
+                "PrimaryCategory": cat_id,
+                "Timestamp": datetime.now(timezone.utc).isoformat(timespec='seconds'),
+                "UserID": self.user_id,
+                "Version": "1.0"
+            }
+            url = self._generar_firma(params)
+            respuesta = self.session.get(url, timeout=self.timeout)
+            respuesta.raise_for_status()
+            
+            root = ET.fromstring(respuesta.content)
+            cuerpo = root.find("Body") or root
+            
+            contenedor = cuerpo.find("Attributes")
+            items = contenedor.findall("Attribute") if contenedor is not None else cuerpo.findall("Attribute")
+            
+            reglas = []
+            for item in items:
+                nombre = item.find("Name").text
+                label = item.find("Label").text if item.find("Label") is not None else nombre
+                obligatorio = item.find("isMandatory").text if item.find("isMandatory") is not None else "0"
+                
+                opciones = []
+                opts_node = item.find("Options")
+                if opts_node is not None:
+                    for opt in opts_node.findall("Option"):
+                        val = opt.find("Name")
+                        if val is not None:
+                            opciones.append(val.text)
+                
+                reglas.append({
+                    "tag_snake": nombre,
+                    "tag_pascal": snake_to_pascal(nombre),
+                    "nombre_humano": label,
+                    "opciones_validas": opciones,
+                    "obligatorio": obligatorio == "1",
+                    "fuente": "GetCategoryAttributes"
+                })
+            
+            logger.info(f"GetCategoryAttributes: {len(reglas)} atributos")
+            return reglas
+        except Exception as e:
+            logger.error(f"Error en GetCategoryAttributes para categoría {cat_id}: {e}")
+            return []
+    
+    def obtener_reglas_desde_content_score(self, cat_id):
+        try:
+            xml_prueba = f"""<?xml version="1.0" encoding="UTF-8"?>
+<Request>
+    <Product>
+        <PrimaryCategory>{cat_id}</PrimaryCategory>
+    </Product>
+</Request>"""
+            
+            params = {
+                "Action": "GetContentScore",
+                "Format": "XML",
+                "Timestamp": datetime.now(timezone.utc).isoformat(),
+                "UserID": self.user_id,
+                "Version": "1.0"
+            }
+            url = self._generar_firma(params)
+            respuesta = self.session.post(url, data=xml_prueba.encode('utf-8'), timeout=self.timeout)
+            respuesta.raise_for_status()
+            
+            root = ET.fromstring(respuesta.content)
+            cuerpo = root.find("Body") or root
+            attrs_node = cuerpo.find(".//Attributes") or cuerpo.find("Attributes")
+            
+            if attrs_node is None:
+                logger.warning("No se encontró nodo Attributes en respuesta de GetContentScore")
+                return []
+            
+            reglas = []
+            for attr in attrs_node.findall("Attribute"):
+                nombre = attr.find("Name").text if attr.find("Name") is not None else None
+                if not nombre:
+                    continue
+                label = attr.find("Label").text if attr.find("Label") is not None else nombre
+                obligatorio = attr.find("IsMandatory").text if attr.find("IsMandatory") is not None else "0"
+                opciones = []
+                opts_node = attr.find("Options")
+                if opts_node is not None:
+                    for opt in opts_node.findall("Option"):
+                        val = opt.find("Name") or opt.find("Value")
+                        if val is not None:
+                            opciones.append(val.text)
+                
+                reglas.append({
+                    "tag_snake": nombre,
+                    "tag_pascal": snake_to_pascal(nombre),
+                    "nombre_humano": label,
+                    "opciones_validas": opciones,
+                    "obligatorio": obligatorio == "1" or obligatorio.lower() == "true",
+                    "fuente": "GetContentScore"
+                })
+            
+            logger.info(f"GetContentScore: {len(reglas)} atributos")
+            return reglas
+        except Exception as e:
+            logger.error(f"Error en GetContentScore para categoría {cat_id}: {e}")
+            return []
+    
+    def obtener_todas_reglas(self, cat_id):
+        reglas_cat = self.obtener_reglas_categoria(cat_id)
+        reglas_score = self.obtener_reglas_desde_content_score(cat_id)
+        
+        reglas_dict = {}
+        for r in reglas_cat:
+            reglas_dict[r['tag_snake']] = r
+        for r in reglas_score:
+            if r['tag_snake'] not in reglas_dict:
+                reglas_dict[r['tag_snake']] = r
+            else:
+                if r['obligatorio'] and not reglas_dict[r['tag_snake']]['obligatorio']:
+                    reglas_dict[r['tag_snake']]['obligatorio'] = True
+        
+        return list(reglas_dict.values())
+    
+    def enviar_producto(self, xml_data):
+        params = {
+            "Action": "ProductCreate",
+            "Format": "XML",
+            "Timestamp": datetime.now(timezone.utc).isoformat(),
+            "UserID": self.user_id,
+            "Version": "1.0"
+        }
+        url = self._generar_firma(params)
+        response = self.session.post(url, data=xml_data.encode('utf-8'), timeout=self.timeout)
+        response.raise_for_status()
+        return response.text
+    
+    def enviar_imagenes(self, sku, urls_imagenes):
+        if not urls_imagenes:
+            return
+        xml_imgs = "".join([f"<Image>{url}</Image>" for url in urls_imagenes])
+        req_img = f"""<?xml version="1.0" encoding="UTF-8"?>
+<Request>
+    <ProductImage>
+        <SellerSku>{sku}</SellerSku>
+        <Images>{xml_imgs}</Images>
+    </ProductImage>
+</Request>"""
+        params = {
+            "Action": "Image",
+            "Format": "XML",
+            "Timestamp": datetime.now(timezone.utc).isoformat(),
+            "UserID": self.user_id,
+            "Version": "1.0"
+        }
+        url = self._generar_firma(params)
+        response = self.session.post(url, data=req_img.encode('utf-8'), timeout=self.timeout)
+        response.raise_for_status()
+        return response.text
+
+
+# ==========================================
+# CLASE PARA MANEJO DE IA (DEEPSEEK) - VERSIÓN CON VALIDACIÓN AVANZADA
+# ==========================================
+
+class DeepSeekHelper:
+    def __init__(self, api_key):
+        self.api_key = api_key
+        self.base_url = "https://api.deepseek.com/v1/chat/completions"
+        self.modelo = "deepseek-chat"
+        # Lista ampliada de atributos numéricos (incluye variantes)
+        self.atributos_numericos = [
+            'FactorSolar', 'CantidadContenidaEnElEmpaque',
+            'NumeroJugadores', 'NumeroDeJugadores', 'NumeroDePersonas',
+            'EdadRecomendada', 'EdadMinima', 'EdadMaxima',
+            'Peso', 'PesoDelProducto',
+            'Altura', 'Alto', 'Ancho', 'Profundidad', 'Largo',
+            'Volumen', 'Capacidad', 'Potencia', 'NumeroPiezas',
+            'Cantidad', 'Numero', 'Piezas'
+        ]
+        self.tags_excluidos = [
+            'ConditionType', 'Name', 'Brand', 'Model', 'Description', 'PrimaryCategory',
+            'SellerSku', 'Variation', 'PackageWidth', 'PackageLength', 'PackageHeight',
+            'PackageWeight', 'QuantityFalabella', 'PriceFalabella', 'SalePriceFalabella',
+            'SaleStartDateFalabella', 'SaleEndDateFalabella', 'ProductId', 'ParentSku',
+            'Taxclass', 'Shipmenttype', 'ConditionTypeNote', 'ProductWarranty', 'SellerWarranty',
+            'PackageContent', 'PackagePieces'
+        ]
+    
+    def generar_atributos(self, nombre_producto, marca, cat_id, reglas, caracteristicas="", prompt_adicional="", max_intentos=2):
+        if not reglas:
+            return ""
+        
+        atributos_relevantes = self._filtrar_atributos_relevantes(reglas)
+        if not atributos_relevantes:
+            logger.info("No hay atributos específicos que generar.")
+            return ""
+        
+        prompt = self._construir_prompt_atributos(nombre_producto, marca, atributos_relevantes, caracteristicas, prompt_adicional)
+        
+        for intento in range(max_intentos):
+            try:
+                xml = self._llamar_deepseek(prompt)
+                if xml:
+                    xml_limpio = self._extraer_tags_validos(xml)
+                    if xml_limpio:
+                        # Primero, filtrar y corregir valores inválidos
+                        xml_filtrado, modificado = self._filtrar_tags_validos(xml_limpio, atributos_relevantes, cat_id)
+                        # Luego, añadir tags faltantes que sean obligatorios o tengan opciones (primera opción)
+                        xml_completo = self._completar_tags_faltantes(xml_filtrado, atributos_relevantes, cat_id)
+                        if xml_completo != xml_filtrado:
+                            logger.info("Se añadieron tags faltantes con valores por defecto.")
+                        logger.info(f"XML generado (intento {intento+1}):\n{xml_completo}")
+                        return xml_completo
+                    else:
+                        logger.warning(f"Intento {intento+1}: No se encontraron tags válidos.")
+                else:
+                    logger.warning(f"Intento {intento+1}: DeepSeek devolvió vacío.")
+            except Exception as e:
+                logger.error(f"Error en intento {intento+1}: {e}")
+        
+        logger.error("No se pudo generar XML después de varios intentos.")
+        return ""
+    
+    def _filtrar_atributos_relevantes(self, reglas):
+        return [r for r in reglas if r['tag_pascal'] not in self.tags_excluidos]
+    
+    def _construir_prompt_atributos(self, nombre, marca, reglas, caracteristicas, prompt_adicional):
+        lista_atributos = []
+        for r in reglas:
+            if r['opciones_validas']:
+                opciones = " / ".join(r['opciones_validas'])
+                linea = f"- {r['tag_pascal']} (opciones: {opciones}) - DEBES elegir UNA de estas opciones exactamente. Si ninguna es adecuada, elige la que consideres más cercana o la primera."
+            else:
+                if r['tag_pascal'] in self.atributos_numericos:
+                    linea = f"- {r['tag_pascal']} (debe ser un número, sin texto adicional. Ejemplo: '2' en lugar de '2-4' o '2 jugadores')"
+                else:
+                    linea = f"- {r['tag_pascal']} (texto libre, máximo 100 caracteres)"
+            lista_atributos.append(linea)
+        
+        texto_reglas = "\n".join(lista_atributos)
+        
+        ejemplo = """
+<RegistroSanitario>NSOC12345-22PE</RegistroSanitario>
+<FactorSolar>50</FactorSolar>
+<TipoDePiel>Todo tipo de piel</TipoDePiel>
+<UsoTratamientosDePiel>Rostro</UsoTratamientosDePiel>
+<CantidadContenidaEnElEmpaque>50</CantidadContenidaEnElEmpaque>
+        """.strip()
+        
+        prompt = f"""Eres un experto en catalogación de productos para Falabella.
+Debes generar los atributos técnicos del siguiente producto:
+
+Producto: {nombre}
+Marca: {marca}
+
+Atributos requeridos (completa cada uno):
+{texto_reglas}
+
+Ejemplo:
+{ejemplo}
+
+Instrucciones:
+- Genera SOLO los atributos listados. No agregues otros.
+- Usa EXACTAMENTE los nombres de los tags en PascalCase (como en el ejemplo).
+- Cada tag debe tener apertura y cierre: <Tag>valor</Tag>.
+- Si un atributo tiene opciones, DEBES elegir UNA de ellas exactamente como aparece en la lista. Si ninguna opción es adecuada, elige la que consideres más cercana o la primera.
+- Si es numérico, responde solo el número (sin letras ni símbolos). Ejemplo: '2' en lugar de '2-4' o '2 jugadores'.
+- Si es texto libre, sé conciso (máx 100 caracteres).
+- Responde ÚNICAMENTE con los tags XML, uno por línea, sin nada más.
+"""
+        if caracteristicas:
+            prompt += f"\n\nCaracterísticas del producto: {caracteristicas}"
+        if prompt_adicional:
+            prompt += f"\n\nInstrucciones adicionales del usuario: {prompt_adicional}"
+        
+        prompt += "\n\nGenera el XML ahora:"
+        return prompt
+    
+    def _extraer_tags_validos(self, texto):
+        patron = r'<([a-zA-Z0-9_]+)>([^<]*)</\1>'
+        matches = re.findall(patron, texto, re.DOTALL)
+        if matches:
+            tags = [f"<{tag}>{contenido}</{tag}>" for tag, contenido in matches]
+            return "\n".join(tags)
+        return ""
+    
+    def _filtrar_tags_validos(self, xml, reglas, cat_id):
+        """
+        Filtra los tags del XML:
+        - Si tiene opciones, verifica que el valor esté en la lista (o en fallback).
+          Si no, usa el mapeo de colores o la primera opción.
+        - Si es numérico, extrae el primer número del valor.
+        - Si es texto libre, se acepta.
+        Retorna (xml_resultante, modificado).
+        """
+        reglas_dict = {r['tag_pascal']: r for r in reglas}
+        patron = r'<([a-zA-Z0-9_]+)>([^<]*)</\1>'
+        matches = re.findall(patron, xml, re.DOTALL)
+        tags_validos = []
+        modificado = False
+        
+        for tag, valor in matches:
+            if tag in reglas_dict:
+                r = reglas_dict[tag]
+                # Verificar si el atributo tiene opciones
+                if r['opciones_validas']:
+                    if valor in r['opciones_validas']:
+                        tags_validos.append(f"<{tag}>{valor}</{tag}>")
+                    else:
+                        # Intentar usar fallback
+                        fallback = obtener_opciones_fallback(cat_id, r['tag_snake'])
+                        if fallback and valor in fallback:
+                            tags_validos.append(f"<{tag}>{valor}</{tag}>")
+                            logger.info(f"Usando fallback para {tag} con valor '{valor}'")
+                        else:
+                            # Intentar mapeo de colores (si el tag parece de color)
+                            if 'color' in tag.lower() or 'variante' in tag.lower():
+                                valor_lower = valor.lower()
+                                for palabra_clave, opcion_default in MAPEO_COLORES.items():
+                                    if palabra_clave in valor_lower:
+                                        # Buscar si la opción_default está en las opciones válidas
+                                        if opcion_default in r['opciones_validas']:
+                                            logger.info(f"Mapeando {tag} de '{valor}' a '{opcion_default}' por palabra clave '{palabra_clave}'")
+                                            tags_validos.append(f"<{tag}>{opcion_default}</{tag}>")
+                                            modificado = True
+                                            break
+                                        else:
+                                            # Si la opción_default no está, buscar una opción que contenga la palabra
+                                            encontrada = False
+                                            for opt in r['opciones_validas']:
+                                                if palabra_clave in opt.lower():
+                                                    logger.info(f"Mapeando {tag} de '{valor}' a '{opt}' por coincidencia parcial")
+                                                    tags_validos.append(f"<{tag}>{opt}</{tag}>")
+                                                    modificado = True
+                                                    encontrada = True
+                                                    break
+                                            if encontrada:
+                                                break
+                                else:
+                                    # No se encontró en mapeo, usar primera opción
+                                    if r['opciones_validas']:
+                                        nuevo_valor = r['opciones_validas'][0]
+                                        logger.warning(f"Corrigiendo {tag} de '{valor}' a primera opción '{nuevo_valor}' (sin coincidencia)")
+                                        tags_validos.append(f"<{tag}>{nuevo_valor}</{tag}>")
+                                        modificado = True
+                                    else:
+                                        # No hay opciones, eliminar
+                                        logger.warning(f"Eliminando tag {tag} con valor inválido '{valor}' (sin opciones)")
+                                        modificado = True
+                            else:
+                                # No es de color, usar primera opción
+                                if r['opciones_validas']:
+                                    nuevo_valor = r['opciones_validas'][0]
+                                    logger.warning(f"Corrigiendo {tag} de '{valor}' a primera opción '{nuevo_valor}'")
+                                    tags_validos.append(f"<{tag}>{nuevo_valor}</{tag}>")
+                                    modificado = True
+                                else:
+                                    logger.warning(f"Eliminando tag {tag} con valor inválido '{valor}' (sin opciones)")
+                                    modificado = True
+                elif tag in self.atributos_numericos or r['tag_snake'] in self.atributos_numericos:
+                    # Atributo numérico: extraer el primer número
+                    numeros = re.findall(r'\d+', valor)
+                    if numeros:
+                        nuevo_valor = numeros[0]
+                        if nuevo_valor != valor:
+                            logger.info(f"Corrigiendo {tag} de '{valor}' a '{nuevo_valor}' (numérico)")
+                            tags_validos.append(f"<{tag}>{nuevo_valor}</{tag}>")
+                            modificado = True
+                        else:
+                            tags_validos.append(f"<{tag}>{valor}</{tag}>")
+                    else:
+                        logger.warning(f"Eliminando tag numérico {tag} con valor no numérico '{valor}'")
+                        modificado = True
+                else:
+                    # Texto libre: aceptamos
+                    tags_validos.append(f"<{tag}>{valor}</{tag}>")
+            else:
+                # Si no está en reglas (no debería pasar), lo dejamos
+                tags_validos.append(f"<{tag}>{valor}</{tag}>")
+        
+        return "\n".join(tags_validos), modificado
+    
+    def _completar_tags_faltantes(self, xml, reglas, cat_id):
+        """
+        Añade tags que no aparecen en el XML pero están en las reglas y tienen opciones.
+        Se usa la primera opción de la lista.
+        """
+        # Obtener tags presentes
+        patron = r'<([a-zA-Z0-9_]+)>'
+        tags_presentes = set(re.findall(patron, xml))
+        tags_faltantes = []
+        for r in reglas:
+            if r['tag_pascal'] not in tags_presentes and r['opciones_validas']:
+                # Usar la primera opción
+                valor_defecto = r['opciones_validas'][0]
+                tags_faltantes.append(f"<{r['tag_pascal']}>{valor_defecto}</{r['tag_pascal']}>")
+                logger.info(f"Añadiendo tag faltante {r['tag_pascal']} con valor '{valor_defecto}'")
+        
+        if tags_faltantes:
+            xml_completo = xml + "\n" + "\n".join(tags_faltantes)
+            return xml_completo
+        else:
+            return xml
+    
+    def _llamar_deepseek(self, prompt):
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}"
+        }
+        data = {
+            "model": self.modelo,
+            "messages": [
+                {"role": "system", "content": "Eres un asistente que responde solo con XML válido."},
+                {"role": "user", "content": prompt}
+            ],
+            "temperature": 0.2,
+            "max_tokens": 800
+        }
+        try:
+            response = requests.post(self.base_url, headers=headers, json=data, timeout=30)
+            if response.status_code != 200:
+                logger.error(f"Error HTTP {response.status_code}: {response.text}")
+                return ""
+            result = response.json()
+            return result['choices'][0]['message']['content'].strip()
+        except Exception as e:
+            logger.error(f"Excepción en llamada a DeepSeek: {e}")
+            return ""
+    
+    def generar_descripcion(self, nombre_producto, caracteristicas="", prompt_adicional=""):
+        prompt = f"""Eres un redactor experto en marketing y copywriting para e-commerce.
+Escribe una descripción de producto persuasiva y profesional siguiendo el modelo AIDA (Atención, Interés, Deseo, Acción).
+
+Producto: {nombre_producto}
+
+Instrucciones:
+- Usa el modelo AIDA.
+- La descripción debe estar en HTML, con párrafos (<p>), negritas (<strong>) para beneficios clave, y viñetas (<ul><li>) para listar características.
+- No incluyas etiquetas <html>, <head> ni <body>.
+- Responde ÚNICAMENTE con el bloque HTML, sin explicaciones.
+
+Ejemplo de estructura:
+<p><strong>Título llamativo</strong></p>
+<p>Párrafo de atención...</p>
+<p><strong>Beneficios clave:</strong></p>
+<ul>
+<li>Beneficio 1</li>
+<li>Beneficio 2</li>
+</ul>
+<p>Llamada a la acción final...</p>
+"""
+        if caracteristicas:
+            prompt += f"\n\nCaracterísticas del producto: {caracteristicas}"
+        if prompt_adicional:
+            prompt += f"\n\nInstrucciones adicionales del usuario: {prompt_adicional}"
+        
+        prompt += "\n\nGenera la descripción ahora:"
+        
+        try:
+            respuesta = self._llamar_deepseek(prompt)
+            respuesta = re.sub(r'```html\s*', '', respuesta, flags=re.IGNORECASE)
+            respuesta = re.sub(r'```\s*', '', respuesta)
+            return respuesta.strip()
+        except Exception as e:
+            logger.error(f"Error generando descripción: {e}")
+            return f"<p><strong>{nombre_producto}</strong></p><p>Producto de alta calidad.</p>"
+    
+    def elegir_categoria(self, nombre_producto, lista_categorias):
+        if not lista_categorias:
+            return None
+        categorias_texto = "\n".join([f"{cat['id']}: {cat['ruta']}" for cat in lista_categorias])
+        prompt = f"""Eres un experto en clasificación de productos para Falabella.
+Debes elegir la categoría más específica (hoja) para el siguiente producto:
+
+Producto: {nombre_producto}
+
+A continuación tienes la lista de categorías disponibles (ID y ruta jerárquica). Elige UNA.
+
+{categorias_texto}
+
+Instrucciones:
+- Analiza el nombre del producto y selecciona la categoría que mejor se ajuste.
+- Responde ÚNICAMENTE con el ID de la categoría (solo números), sin texto adicional.
+
+ID de la categoría elegida:"""
+        try:
+            respuesta = self._llamar_deepseek(prompt)
+            id_categoria = re.sub(r'\D', '', respuesta)
+            if id_categoria:
+                return id_categoria
+            else:
+                logger.warning("DeepSeek no devolvió un ID numérico")
+                return None
+        except Exception as e:
+            logger.error(f"Error en elección de categoría: {e}")
+            return None
+
+
+# ==========================================
+# LÓGICA DE PROCESAMIENTO
+# ==========================================
+
+class ProcesadorProductos:
+    def __init__(self, ruta_excel, user_falabella, key_falabella, key_ia, prompt_adicional, callback_log, callback_progreso, callback_final):
+        self.ruta_excel = ruta_excel
+        self.user_falabella = user_falabella
+        self.key_falabella = key_falabella
+        self.key_ia = key_ia
+        self.prompt_adicional = prompt_adicional
+        self.callback_log = callback_log
+        self.callback_progreso = callback_progreso
+        self.callback_final = callback_final
+        self.detener = False
+        
+        self.falabella = FalabellaAPI(user_falabella, key_falabella)
+        self.ia = DeepSeekHelper(key_ia)
+        self.cache_reglas = {}
+    
+    def log(self, mensaje):
+        self.callback_log(mensaje)
+        logger.info(mensaje.strip())
+    
+    def _limpiar_str(self, valor):
+        if pd.isna(valor):
+            return ""
+        return str(valor).strip()
+    
+    def _procesar_urls_imagenes(self, urls):
+        if pd.isna(urls):
+            return []
+        return [u.strip() for u in str(urls).split(',') if u.strip()]
+    
+    def _extraer_palabras_clave(self, texto):
+        texto_norm = normalizar_texto(texto)
+        stopwords = {'de', 'la', 'el', 'los', 'las', 'y', 'a', 'en', 'con', 'para', 'por', 'del', 'al', 'una', 'un', 'unas', 'unos', 'e', 'o', 'u', 'que', 'es', 'son', 'fue', 'ser', 'como', 'mas', 'pero', 'sin', 'sobre', 'entre', 'hasta', 'desde', 'durante', 'mediante', 'vs', 'versus', 'edicion', 'edicion', 'version', 'modelo', 'color', 'tamano', 'tipo', 'marca', 'serie', 'generico', 'generica', 'con', 'para', 'por', 'sin'}
+        palabras = re.findall(r'\b[a-z]+\b', texto_norm)
+        return [p for p in palabras if p not in stopwords and len(p) > 2]
+    
+    def ejecutar(self):
+        try:
+            self.log(f"📂 Leyendo archivo: {self.ruta_excel}")
+            df = pd.read_excel(self.ruta_excel)
+            
+            columnas_base = ['SKU', 'Nombre', 'Marca', 'Precio', 'Stock', 'URL_Imagen',
+                             'Modelo', 'Precio_Oferta', 'Fecha_Inicio', 'Fecha_Fin']
+            tiene_caracteristicas = 'Características' in df.columns
+            
+            for col in df.columns:
+                df[col] = df[col].apply(lambda x: self._limpiar_str(x))
+            
+            df['sku_valido'] = df['SKU'].str.len() > 0
+            df['nombre_valido'] = df['Nombre'].str.len() > 0
+            
+            for idx, row in df.iterrows():
+                if not row['sku_valido'] or not row['nombre_valido']:
+                    self.log(f"⚠️ Fila {idx+2}: SKU o Nombre vacío, se omite.")
+            
+            df_validas = df[df['sku_valido'] & df['nombre_valido']].copy()
+            total_validas = len(df_validas)
+            self.log(f"📊 Total filas en Excel: {len(df)}. Filas válidas a procesar: {total_validas}")
+            
+            if total_validas == 0:
+                self.log("⚠️ No hay filas válidas para procesar.")
+                self.callback_final(False, "No hay productos válidos en el Excel.")
+                return
+            
+            # Obtener el árbol de categorías (una vez para todos los productos)
+            _, _, hojas = self.falabella.obtener_arbol_categorias()
+            
+            for idx, row in df_validas.iterrows():
+                if self.detener:
+                    self.log("⛔ Proceso detenido por el usuario.")
+                    break
+                
+                sku_original = row['SKU']
+                if not sku_original.isdigit():
+                    self.log(f"⚠️ El SKU '{sku_original}' no es numérico. Puede causar errores en algunos campos.")
+                
+                nombre = row['Nombre']
+                marca = row.get('Marca', 'Generica')
+                modelo = row.get('Modelo', 'GEN')
+                precio = row.get('Precio', '0')
+                precio_oferta = row.get('Precio_Oferta', '')
+                stock = row.get('Stock', '0').replace(".0", "")
+                fecha_ini = row.get('Fecha_Inicio', '').split(" ")[0] if row.get('Fecha_Inicio') else ''
+                fecha_fin = row.get('Fecha_Fin', '').split(" ")[0] if row.get('Fecha_Fin') else ''
+                urls_imagenes = self._procesar_urls_imagenes(row.get('URL_Imagen', ''))
+                
+                caracteristicas = row.get('Características', '') if tiene_caracteristicas else ''
+                
+                # ========== OBTENER CATEGORÍA ==========
+                self.log(f"🔍 Consultando categoría sugerida para: {nombre}")
+                cat_id_sugerida = self.falabella.obtener_categoria_sugerida(nombre)
+                
+                # Extraer palabras clave del nombre
+                palabras_clave = self._extraer_palabras_clave(nombre)
+                self.log(f"Palabras clave extraídas (normalizadas): {palabras_clave}")
+                
+                # Buscar candidatos en las hojas usando coincidencia flexible
+                candidatos = []
+                if palabras_clave:
+                    for h in hojas:
+                        palabras_ruta = h['ruta_norm'].split()
+                        if any(any(p in palabra_ruta for palabra_ruta in palabras_ruta) for p in palabras_clave) or any(p in h['nombre_norm'] for p in palabras_clave):
+                            candidatos.append({'id': h['id'], 'ruta': h['ruta']})
+                
+                # Eliminar duplicados por ID
+                candidatos = list({c['id']: c for c in candidatos}.values())
+                
+                if candidatos:
+                    self.log(f"Se encontraron {len(candidatos)} categorías candidatas.")
+                    # Mostrar candidatos para depuración
+                    for c in candidatos:
+                        self.log(f"  - {c['id']}: {c['ruta']}")
+                    # Usar DeepSeek para elegir la mejor
+                    cat_id = self.ia.elegir_categoria(nombre, candidatos)
+                    if not cat_id:
+                        self.log("⚠️ La IA no pudo elegir. Se usará sugerencia de la API.")
+                        cat_id = cat_id_sugerida
+                    else:
+                        self.log(f"✅ Categoría elegida por IA: {cat_id}")
+                else:
+                    self.log("No se encontraron candidatos por palabras clave. Usando sugerencia de la API.")
+                    cat_id = cat_id_sugerida
+                
+                if not cat_id:
+                    self.log("❌ No se pudo obtener categoría. Se omite este producto.")
+                    continue
+                
+                self.log(f"\n--- Procesando {sku_original}: {nombre} (Cat: {cat_id}) ---")
+                self.callback_progreso(idx, total_validas)
+                
+                # Obtener reglas de categoría (con caché)
+                if cat_id not in self.cache_reglas:
+                    self.log(f"📡 Consultando reglas para categoría {cat_id} (GetCategoryAttributes + GetContentScore)...")
+                    self.cache_reglas[cat_id] = self.falabella.obtener_todas_reglas(cat_id)
+                reglas = self.cache_reglas[cat_id]
+                
+                if reglas:
+                    self.log(f"📋 Se encontraron {len(reglas)} atributos a completar:")
+                    for r in reglas:
+                        if r['opciones_validas']:
+                            opts = f"Opciones: {r['opciones_validas'][:5]}"
+                        else:
+                            opts = "Texto libre"
+                        self.log(f"   - {r['tag_pascal']} ({r['nombre_humano']}) [{opts}] (fuente: {r.get('fuente', 'desconocida')})")
+                else:
+                    self.log("ℹ️ Esta categoría no tiene atributos especiales.")
+                
+                # Generar atributos con DeepSeek (pasando cat_id para posibles fallbacks)
+                atributos_xml = ""
+                if reglas:
+                    self.log("🧠 Generando atributos técnicos con DeepSeek...")
+                    atributos_xml = self.ia.generar_atributos(nombre, marca, cat_id, reglas, caracteristicas, self.prompt_adicional)
+                    if atributos_xml:
+                        self.log(f"✅ Atributos generados. XML:\n{atributos_xml}")
+                    else:
+                        self.log("⚠️ No se pudieron generar atributos.")
+                
+                # Generar descripción
+                self.log("✍️ Generando descripción comercial con modelo AIDA...")
+                desc_html = self.ia.generar_descripcion(nombre, caracteristicas, self.prompt_adicional)
+                
+                # Armar XML de oferta
+                xml_oferta = ""
+                if precio_oferta and precio_oferta.lower() != 'nan' and fecha_ini and fecha_fin:
+                    xml_oferta = f"<SpecialPrice>{precio_oferta}</SpecialPrice><SpecialFromDate>{fecha_ini}</SpecialFromDate><SpecialToDate>{fecha_fin}</SpecialToDate>"
+                
+                # Construir XML completo
+                xml_create = f"""<?xml version="1.0" encoding="UTF-8"?>
+<Request>
+    <Product>
+        <SellerSku>{sku_original}</SellerSku>
+        <Name>{nombre}</Name>
+        <PrimaryCategory>{cat_id}</PrimaryCategory>
+        <Description><![CDATA[{desc_html}]]></Description>
+        <Brand>{marca}</Brand>
+        <Model>{modelo}</Model>
+        <Condition>new</Condition>
+        <Variation>Única</Variation>
+        <ProductData>
+            <ConditionTypeNote>Producto nuevo en su empaque original</ConditionTypeNote>
+            <ProductWarranty>Garantía del fabricante por 1 mes</ProductWarranty>
+            <SellerWarranty>1 mes</SellerWarranty>
+            <PackageContent>1 unidad</PackageContent>
+            <ConditionType>Nuevo</ConditionType>
+            <PackageHeight>10</PackageHeight>
+            <PackageLength>10</PackageLength>
+            <PackageWeight>1</PackageWeight>
+            <PackageWidth>10</PackageWidth>
+            <Model>{modelo}</Model>
+            {atributos_xml}
+        </ProductData>
+        <BusinessUnits>
+            <BusinessUnit>
+                <OperatorCode>fape</OperatorCode>
+                <Price>{precio}</Price>
+                <Stock>{stock}</Stock>
+                <Status>active</Status>
+                {xml_oferta}
+            </BusinessUnit>
+        </BusinessUnits>
+    </Product>
+</Request>"""
+                
+                # Enviar a Falabella
+                self.log("📦 Enviando producto a Falabella...")
+                try:
+                    respuesta_xml = self.falabella.enviar_producto(xml_create)
+                    self.log(f"📨 Respuesta de Falabella: {respuesta_xml[:300]}...")
+                    
+                    if "<SuccessResponse>" in respuesta_xml:
+                        self.log(f"✅ Producto creado exitosamente.")
+                    else:
+                        errores = self._extraer_campos_faltantes(respuesta_xml)
+                        if errores:
+                            self.log(f"⚠️ Falabella reporta campos obligatorios vacíos: {', '.join(errores)}")
+                        else:
+                            self.log(f"⚠️ Error no identificado en respuesta.")
+                except Exception as e:
+                    self.log(f"❌ Error al crear producto: {e}")
+                
+                # Subir imágenes
+                if urls_imagenes:
+                    self.log("🖼️ Subiendo imágenes...")
+                    try:
+                        self.falabella.enviar_imagenes(sku_original, urls_imagenes)
+                        self.log(f"✅ Imágenes subidas para {sku_original}")
+                    except Exception as e:
+                        self.log(f"❌ Error al subir imágenes: {e}")
+                
+                time.sleep(1)
+            
+            if not self.detener:
+                self.log("\n🎉 Proceso completado.")
+                self.callback_final(True, "Proceso terminado.")
+            else:
+                self.callback_final(False, "Proceso detenido por el usuario.")
+                
+        except Exception as e:
+            logger.exception("Error fatal en procesamiento")
+            self.log(f"❌ Error fatal: {e}")
+            self.callback_final(False, f"Error: {e}")
+    
+    def _extraer_campos_faltantes(self, respuesta_xml):
+        try:
+            root = ET.fromstring(respuesta_xml)
+            errores = []
+            for elem in root.iter():
+                if elem.text and "cannot be empty" in elem.text:
+                    match = re.search(r"Field '([^']+)'", elem.text)
+                    if match:
+                        errores.append(match.group(1))
+            return errores
+        except Exception as e:
+            logger.error(f"Error parseando respuesta de Falabella: {e}")
+            return []
+
+
+# ==========================================
+# INTERFAZ GRÁFICA
+# ==========================================
+
+class Aplicacion:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("True Beauty AI Autónoma - Carga Masiva Falabella")
+        self.root.geometry("950x950")
+        self.root.configure(bg="#e6f2ff")
+        
+        self.style = ttk.Style()
+        self.style.theme_use('clam')
+        
+        self.style.configure('TLabel', background='#e6f2ff', font=('Segoe UI', 10))
+        self.style.configure('TEntry', fieldbackground='white', font=('Segoe UI', 10))
+        self.style.configure('TButton', font=('Segoe UI', 10, 'bold'), background='#0077be', foreground='white')
+        self.style.map('TButton', background=[('active', '#005a9e')])
+        
+        self.procesador = None
+        self.hilo = None
+        
+        self._crear_widgets()
+    
+    def _crear_widgets(self):
+        titulo = tk.Label(
+            self.root,
+            text="✨ True Beauty AI Autónoma ✨",
+            font=("Segoe UI", 20, "bold"),
+            bg="#e6f2ff",
+            fg="#003366"
+        )
+        titulo.pack(pady=(20, 5))
+        
+        subtitulo = tk.Label(
+            self.root,
+            text="Sistema de carga masiva para Falabella con inteligencia artificial",
+            font=("Segoe UI", 11, "italic"),
+            bg="#e6f2ff",
+            fg="#004488"
+        )
+        subtitulo.pack(pady=(0, 20))
+        
+        frame_creds = ttk.Frame(self.root, padding="15")
+        frame_creds.pack(fill=tk.X, padx=30, pady=10)
+        
+        ttk.Label(frame_creds, text="Usuario Falabella:").grid(row=0, column=0, sticky=tk.W, pady=5)
+        self.entry_user = ttk.Entry(frame_creds, width=60)
+        self.entry_user.grid(row=0, column=1, pady=5, padx=10)
+        self.entry_user.insert(0, "diazanthony461@gmail.com")
+        
+        ttk.Label(frame_creds, text="API Key Falabella:").grid(row=1, column=0, sticky=tk.W, pady=5)
+        self.entry_apikey = ttk.Entry(frame_creds, width=60, show="*")
+        self.entry_apikey.grid(row=1, column=1, pady=5, padx=10)
+        
+        ttk.Label(frame_creds, text="DeepSeek API Key:").grid(row=2, column=0, sticky=tk.W, pady=5)
+        self.entry_deepseek = ttk.Entry(frame_creds, width=60, show="*")
+        self.entry_deepseek.grid(row=2, column=1, pady=5, padx=10)
+        
+        frame_file = ttk.Frame(self.root, padding="15")
+        frame_file.pack(fill=tk.X, padx=30, pady=5)
+        
+        ttk.Label(frame_file, text="Archivo Excel:").pack(side=tk.LEFT)
+        self.entry_ruta = ttk.Entry(frame_file, width=70)
+        self.entry_ruta.pack(side=tk.LEFT, padx=10)
+        self.btn_buscar = ttk.Button(frame_file, text="📁 Buscar", command=self.buscar_excel)
+        self.btn_buscar.pack(side=tk.LEFT)
+        
+        frame_prompt = ttk.Frame(self.root, padding="15")
+        frame_prompt.pack(fill=tk.X, padx=30, pady=5)
+        
+        ttk.Label(frame_prompt, text="Instrucciones adicionales para la IA (opcional):").pack(anchor=tk.W)
+        self.prompt_adicional = scrolledtext.ScrolledText(frame_prompt, height=4, width=80, wrap=tk.WORD)
+        self.prompt_adicional.pack(fill=tk.X, pady=5)
+        ttk.Label(frame_prompt, text="Ej: 'Destaca que es vegano y libre de crueldad animal'", font=("Segoe UI", 9, "italic"), foreground="gray").pack(anchor=tk.W)
+        
+        frame_botones = ttk.Frame(self.root)
+        frame_botones.pack(fill=tk.X, padx=30, pady=15)
+        
+        self.btn_iniciar = ttk.Button(
+            frame_botones,
+            text="🚀 INICIAR PROCESO AUTOMÁTICO",
+            command=self.iniciar_proceso
+        )
+        self.btn_iniciar.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=5)
+        
+        self.btn_detener = ttk.Button(
+            frame_botones,
+            text="⏹️ DETENER",
+            command=self.detener_proceso,
+            state=tk.DISABLED
+        )
+        self.btn_detener.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=5)
+        
+        frame_progreso = ttk.Frame(self.root)
+        frame_progreso.pack(fill=tk.X, padx=30, pady=5)
+        
+        self.progreso = ttk.Progressbar(frame_progreso, orient=tk.HORIZONTAL, length=100, mode='determinate')
+        self.progreso.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 10))
+        
+        self.label_progreso = ttk.Label(frame_progreso, text="0/0 productos")
+        self.label_progreso.pack(side=tk.RIGHT)
+        
+        log_frame = ttk.Frame(self.root)
+        log_frame.pack(fill=tk.BOTH, expand=True, padx=30, pady=10)
+        
+        self.pantalla = scrolledtext.ScrolledText(
+            log_frame,
+            height=20,
+            bg="#1e1e1e",
+            fg="#00ff00",
+            font=("Consolas", 10),
+            insertbackground='white'
+        )
+        self.pantalla.pack(fill=tk.BOTH, expand=True)
+    
+    def buscar_excel(self):
+        ruta = filedialog.askopenfilename(filetypes=[("Excel", "*.xlsx")])
+        if ruta:
+            self.entry_ruta.delete(0, tk.END)
+            self.entry_ruta.insert(0, ruta)
+            self.escribir_consola(f"📁 Excel cargado: {ruta}\n")
+    
+    def escribir_consola(self, texto):
+        self.pantalla.insert(tk.END, texto)
+        self.pantalla.see(tk.END)
+        self.root.update_idletasks()
+    
+    def actualizar_progreso(self, actual, total):
+        if total > 0:
+            porcentaje = (actual + 1) / total * 100
+            self.progreso['value'] = porcentaje
+            self.label_progreso.config(text=f"{actual+1}/{total} productos")
+            self.root.update_idletasks()
+    
+    def finalizar_proceso(self, exito, mensaje):
+        self.btn_iniciar.config(state=tk.NORMAL)
+        self.btn_detener.config(state=tk.DISABLED)
+        self.progreso['value'] = 0
+        if exito:
+            messagebox.showinfo("✅ Finalizado", mensaje, parent=self.root)
+        else:
+            messagebox.showerror("❌ Error", mensaje, parent=self.root)
+    
+    def iniciar_proceso(self):
+        ruta = self.entry_ruta.get().strip()
+        user = self.entry_user.get().strip()
+        apikey = self.entry_apikey.get().strip()
+        deepseek_key = self.entry_deepseek.get().strip()
+        prompt_adicional = self.prompt_adicional.get("1.0", tk.END).strip()
+        
+        if not ruta:
+            messagebox.showwarning("Faltan datos", "Debes seleccionar un archivo Excel.")
+            return
+        if not user:
+            messagebox.showwarning("Faltan datos", "Ingresa el usuario de Falabella.")
+            return
+        if not apikey:
+            messagebox.showwarning("Faltan datos", "Ingresa la API Key de Falabella.")
+            return
+        if not deepseek_key:
+            messagebox.showwarning("Faltan datos", "Ingresa la API Key de DeepSeek.")
+            return
+        
+        self.btn_iniciar.config(state=tk.DISABLED)
+        self.btn_detener.config(state=tk.NORMAL)
+        self.progreso['value'] = 0
+        self.label_progreso.config(text="Iniciando...")
+        
+        self.procesador = ProcesadorProductos(
+            ruta_excel=ruta,
+            user_falabella=user,
+            key_falabella=apikey,
+            key_ia=deepseek_key,
+            prompt_adicional=prompt_adicional,
+            callback_log=self.escribir_consola,
+            callback_progreso=self.actualizar_progreso,
+            callback_final=self.finalizar_proceso
+        )
+        
+        self.hilo = threading.Thread(target=self.procesador.ejecutar, daemon=True)
+        self.hilo.start()
+    
+    def detener_proceso(self):
+        if self.procesador:
+            self.procesador.detener = True
+            self.escribir_consola("⏸️ Deteniendo proceso...\n")
+            self.btn_detener.config(state=tk.DISABLED)
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = Aplicacion(root)
+    root.mainloop()
