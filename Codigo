@@ -14,6 +14,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 import re
 import unicodedata
+import json  # Importante: Añadido para el manejo robusto de la IA
 
 # ==========================================
 # CONFIGURACIÓN DE LOGGING
@@ -123,12 +124,6 @@ class FalabellaAPI:
     
     # ========== Obtener y cachear el árbol de categorías ==========
     def obtener_arbol_categorias(self):
-        """
-        Obtiene el árbol completo de categorías y construye:
-        - hijos_por_padre: dict {id_padre: [lista de hijos con {id, nombre}]}
-        - info_categorias: dict {id: {nombre, ruta}}
-        - hojas: lista de todas las categorías hoja con {id, ruta, ruta_norm, nombre_norm}
-        """
         if self.cache_arbol_categorias is not None:
             return self.cache_hijos_por_padre, self.cache_info_categorias, self.cache_hojas
         
@@ -176,7 +171,6 @@ class FalabellaAPI:
                     for subcat in subcats.findall("Category"):
                         procesar_nodo(subcat, cat_id, ruta_nueva)
                 else:
-                    # Es una hoja
                     ruta_completa = " > ".join(ruta_nueva)
                     hojas.append({
                         "id": cat_id,
@@ -184,7 +178,7 @@ class FalabellaAPI:
                         "ruta_norm": normalizar_texto(ruta_completa),
                         "nombre_norm": normalizar_texto(nombre)
                     })
-            
+        
             raiz = cuerpo.find(".//CategoryTree") or cuerpo.find(".//Categories") or cuerpo
             procesar_nodo(raiz, None, [])
             
@@ -388,7 +382,7 @@ class FalabellaAPI:
 
 
 # ==========================================
-# CLASE PARA MANEJO DE IA (DEEPSEEK) - VERSIÓN CON VALIDACIÓN AVANZADA
+# CLASE PARA MANEJO DE IA (DEEPSEEK)
 # ==========================================
 
 class DeepSeekHelper:
@@ -396,7 +390,6 @@ class DeepSeekHelper:
         self.api_key = api_key
         self.base_url = "https://api.deepseek.com/v1/chat/completions"
         self.modelo = "deepseek-chat"
-        # Lista ampliada de atributos numéricos (incluye variantes)
         self.atributos_numericos = [
             'FactorSolar', 'CantidadContenidaEnElEmpaque',
             'NumeroJugadores', 'NumeroDeJugadores', 'NumeroDePersonas',
@@ -428,20 +421,19 @@ class DeepSeekHelper:
         
         for intento in range(max_intentos):
             try:
-                xml = self._llamar_deepseek(prompt)
-                if xml:
-                    xml_limpio = self._extraer_tags_validos(xml)
+                respuesta_ia = self._llamar_deepseek(prompt)
+                if respuesta_ia:
+                    xml_limpio = self._extraer_tags_validos(respuesta_ia)
                     if xml_limpio:
-                        # Primero, filtrar y corregir valores inválidos
                         xml_filtrado, modificado = self._filtrar_tags_validos(xml_limpio, atributos_relevantes, cat_id)
-                        # Luego, añadir tags faltantes que sean obligatorios o tengan opciones (primera opción)
                         xml_completo = self._completar_tags_faltantes(xml_filtrado, atributos_relevantes, cat_id)
+                        
                         if xml_completo != xml_filtrado:
                             logger.info("Se añadieron tags faltantes con valores por defecto.")
                         logger.info(f"XML generado (intento {intento+1}):\n{xml_completo}")
                         return xml_completo
                     else:
-                        logger.warning(f"Intento {intento+1}: No se encontraron tags válidos.")
+                        logger.warning(f"Intento {intento+1}: No se encontraron tags o JSON válido.")
                 else:
                     logger.warning(f"Intento {intento+1}: DeepSeek devolvió vacío.")
             except Exception as e:
@@ -458,70 +450,70 @@ class DeepSeekHelper:
         for r in reglas:
             if r['opciones_validas']:
                 opciones = " / ".join(r['opciones_validas'])
-                linea = f"- {r['tag_pascal']} (opciones: {opciones}) - DEBES elegir UNA de estas opciones exactamente. Si ninguna es adecuada, elige la que consideres más cercana o la primera."
+                linea = f'- "{r["tag_pascal"]}": "Elegir exactamente una de: {opciones}"'
             else:
                 if r['tag_pascal'] in self.atributos_numericos:
-                    linea = f"- {r['tag_pascal']} (debe ser un número, sin texto adicional. Ejemplo: '2' en lugar de '2-4' o '2 jugadores')"
+                    linea = f'- "{r["tag_pascal"]}": "Número (ej. 2)"'
                 else:
-                    linea = f"- {r['tag_pascal']} (texto libre, máximo 100 caracteres)"
+                    linea = f'- "{r["tag_pascal"]}": "Texto libre (máximo 100 caracteres)"'
             lista_atributos.append(linea)
         
         texto_reglas = "\n".join(lista_atributos)
         
-        ejemplo = """
-<RegistroSanitario>NSOC12345-22PE</RegistroSanitario>
-<FactorSolar>50</FactorSolar>
-<TipoDePiel>Todo tipo de piel</TipoDePiel>
-<UsoTratamientosDePiel>Rostro</UsoTratamientosDePiel>
-<CantidadContenidaEnElEmpaque>50</CantidadContenidaEnElEmpaque>
-        """.strip()
-        
         prompt = f"""Eres un experto en catalogación de productos para Falabella.
-Debes generar los atributos técnicos del siguiente producto:
+Debes generar los atributos técnicos del siguiente producto en formato JSON estricto.
 
 Producto: {nombre}
 Marca: {marca}
 
-Atributos requeridos (completa cada uno):
+Atributos requeridos:
 {texto_reglas}
 
-Ejemplo:
-{ejemplo}
-
 Instrucciones:
-- Genera SOLO los atributos listados. No agregues otros.
-- Usa EXACTAMENTE los nombres de los tags en PascalCase (como en el ejemplo).
-- Cada tag debe tener apertura y cierre: <Tag>valor</Tag>.
-- Si un atributo tiene opciones, DEBES elegir UNA de ellas exactamente como aparece en la lista. Si ninguna opción es adecuada, elige la que consideres más cercana o la primera.
-- Si es numérico, responde solo el número (sin letras ni símbolos). Ejemplo: '2' en lugar de '2-4' o '2 jugadores'.
-- Si es texto libre, sé conciso (máx 100 caracteres).
-- Responde ÚNICAMENTE con los tags XML, uno por línea, sin nada más.
+- Responde ÚNICAMENTE con un objeto JSON válido donde las claves sean exactamente los nombres de los atributos listados.
+- No agregues texto adicional, saludos ni bloques de código extra.
+- Si un atributo tiene opciones, DEBES elegir UNA de ellas exactamente como aparece en la lista.
+
+Ejemplo de respuesta esperada:
+{{
+    "RegistroSanitario": "NSOC12345-22PE",
+    "FactorSolar": "50",
+    "TipoDePiel": "Todo tipo de piel",
+    "CantidadContenidaEnElEmpaque": "50"
+}}
 """
         if caracteristicas:
             prompt += f"\n\nCaracterísticas del producto: {caracteristicas}"
         if prompt_adicional:
             prompt += f"\n\nInstrucciones adicionales del usuario: {prompt_adicional}"
         
-        prompt += "\n\nGenera el XML ahora:"
+        prompt += "\n\nGenera el JSON ahora:"
         return prompt
     
     def _extraer_tags_validos(self, texto):
-        patron = r'<([a-zA-Z0-9_]+)>([^<]*)</\1>'
-        matches = re.findall(patron, texto, re.DOTALL)
-        if matches:
-            tags = [f"<{tag}>{contenido}</{tag}>" for tag, contenido in matches]
+        try:
+            # Limpiamos por si la IA devuelve el texto envuelto en ```json ... ```
+            texto_limpio = re.sub(r'```json\s*', '', texto, flags=re.IGNORECASE)
+            texto_limpio = re.sub(r'```\s*', '', texto_limpio).strip()
+            
+            # Convertimos el texto JSON a un diccionario de Python
+            datos_json = json.loads(texto_limpio)
+            
+            # Construimos el XML perfecto a partir del diccionario
+            tags = [f"<{tag}>{str(contenido).strip()}</{tag}>" for tag, contenido in datos_json.items()]
             return "\n".join(tags)
-        return ""
+            
+        except Exception as e:
+            logger.error(f"Error decodificando el JSON de DeepSeek: {e} - Intentando método alternativo por si devolvió XML.")
+            # Fallback en caso de que la IA devuelva XML en lugar de JSON
+            patron = r'<([a-zA-Z0-9_]+)>([^<]*)</\1>'
+            matches = re.findall(patron, texto, re.DOTALL)
+            if matches:
+                tags = [f"<{tag}>{contenido}</{tag}>" for tag, contenido in matches]
+                return "\n".join(tags)
+            return ""
     
     def _filtrar_tags_validos(self, xml, reglas, cat_id):
-        """
-        Filtra los tags del XML:
-        - Si tiene opciones, verifica que el valor esté en la lista (o en fallback).
-          Si no, usa el mapeo de colores o la primera opción.
-        - Si es numérico, extrae el primer número del valor.
-        - Si es texto libre, se acepta.
-        Retorna (xml_resultante, modificado).
-        """
         reglas_dict = {r['tag_pascal']: r for r in reglas}
         patron = r'<([a-zA-Z0-9_]+)>([^<]*)</\1>'
         matches = re.findall(patron, xml, re.DOTALL)
@@ -531,30 +523,25 @@ Instrucciones:
         for tag, valor in matches:
             if tag in reglas_dict:
                 r = reglas_dict[tag]
-                # Verificar si el atributo tiene opciones
                 if r['opciones_validas']:
                     if valor in r['opciones_validas']:
                         tags_validos.append(f"<{tag}>{valor}</{tag}>")
                     else:
-                        # Intentar usar fallback
                         fallback = obtener_opciones_fallback(cat_id, r['tag_snake'])
                         if fallback and valor in fallback:
                             tags_validos.append(f"<{tag}>{valor}</{tag}>")
                             logger.info(f"Usando fallback para {tag} con valor '{valor}'")
                         else:
-                            # Intentar mapeo de colores (si el tag parece de color)
                             if 'color' in tag.lower() or 'variante' in tag.lower():
                                 valor_lower = valor.lower()
                                 for palabra_clave, opcion_default in MAPEO_COLORES.items():
                                     if palabra_clave in valor_lower:
-                                        # Buscar si la opción_default está en las opciones válidas
                                         if opcion_default in r['opciones_validas']:
                                             logger.info(f"Mapeando {tag} de '{valor}' a '{opcion_default}' por palabra clave '{palabra_clave}'")
                                             tags_validos.append(f"<{tag}>{opcion_default}</{tag}>")
                                             modificado = True
                                             break
                                         else:
-                                            # Si la opción_default no está, buscar una opción que contenga la palabra
                                             encontrada = False
                                             for opt in r['opciones_validas']:
                                                 if palabra_clave in opt.lower():
@@ -566,18 +553,15 @@ Instrucciones:
                                             if encontrada:
                                                 break
                                 else:
-                                    # No se encontró en mapeo, usar primera opción
                                     if r['opciones_validas']:
                                         nuevo_valor = r['opciones_validas'][0]
                                         logger.warning(f"Corrigiendo {tag} de '{valor}' a primera opción '{nuevo_valor}' (sin coincidencia)")
                                         tags_validos.append(f"<{tag}>{nuevo_valor}</{tag}>")
                                         modificado = True
                                     else:
-                                        # No hay opciones, eliminar
                                         logger.warning(f"Eliminando tag {tag} con valor inválido '{valor}' (sin opciones)")
                                         modificado = True
                             else:
-                                # No es de color, usar primera opción
                                 if r['opciones_validas']:
                                     nuevo_valor = r['opciones_validas'][0]
                                     logger.warning(f"Corrigiendo {tag} de '{valor}' a primera opción '{nuevo_valor}'")
@@ -587,7 +571,6 @@ Instrucciones:
                                     logger.warning(f"Eliminando tag {tag} con valor inválido '{valor}' (sin opciones)")
                                     modificado = True
                 elif tag in self.atributos_numericos or r['tag_snake'] in self.atributos_numericos:
-                    # Atributo numérico: extraer el primer número
                     numeros = re.findall(r'\d+', valor)
                     if numeros:
                         nuevo_valor = numeros[0]
@@ -601,35 +584,25 @@ Instrucciones:
                         logger.warning(f"Eliminando tag numérico {tag} con valor no numérico '{valor}'")
                         modificado = True
                 else:
-                    # Texto libre: aceptamos
                     tags_validos.append(f"<{tag}>{valor}</{tag}>")
             else:
-                # Si no está en reglas (no debería pasar), lo dejamos
                 tags_validos.append(f"<{tag}>{valor}</{tag}>")
         
         return "\n".join(tags_validos), modificado
     
     def _completar_tags_faltantes(self, xml, reglas, cat_id):
-        """
-        Añade tags que no aparecen en el XML pero están en las reglas y tienen opciones.
-        Se usa la primera opción de la lista.
-        """
-        # Obtener tags presentes
         patron = r'<([a-zA-Z0-9_]+)>'
         tags_presentes = set(re.findall(patron, xml))
         tags_faltantes = []
         for r in reglas:
             if r['tag_pascal'] not in tags_presentes and r['opciones_validas']:
-                # Usar la primera opción
                 valor_defecto = r['opciones_validas'][0]
                 tags_faltantes.append(f"<{r['tag_pascal']}>{valor_defecto}</{r['tag_pascal']}>")
                 logger.info(f"Añadiendo tag faltante {r['tag_pascal']} con valor '{valor_defecto}'")
         
         if tags_faltantes:
-            xml_completo = xml + "\n" + "\n".join(tags_faltantes)
-            return xml_completo
-        else:
-            return xml
+            return xml + "\n" + "\n".join(tags_faltantes)
+        return xml
     
     def _llamar_deepseek(self, prompt):
         headers = {
@@ -639,7 +612,7 @@ Instrucciones:
         data = {
             "model": self.modelo,
             "messages": [
-                {"role": "system", "content": "Eres un asistente que responde solo con XML válido."},
+                {"role": "system", "content": "Eres un asistente técnico que responde únicamente en formato JSON o HTML según se te pida."},
                 {"role": "user", "content": prompt}
             ],
             "temperature": 0.2,
@@ -659,7 +632,6 @@ Instrucciones:
     def generar_descripcion(self, nombre_producto, caracteristicas="", prompt_adicional=""):
         prompt = f"""Eres un redactor experto en marketing y copywriting para e-commerce.
 Escribe una descripción de producto persuasiva y profesional siguiendo el modelo AIDA (Atención, Interés, Deseo, Acción).
-
 Producto: {nombre_producto}
 
 Instrucciones:
@@ -667,7 +639,6 @@ Instrucciones:
 - La descripción debe estar en HTML, con párrafos (<p>), negritas (<strong>) para beneficios clave, y viñetas (<ul><li>) para listar características.
 - No incluyas etiquetas <html>, <head> ni <body>.
 - Responde ÚNICAMENTE con el bloque HTML, sin explicaciones.
-
 Ejemplo de estructura:
 <p><strong>Título llamativo</strong></p>
 <p>Párrafo de atención...</p>
@@ -703,14 +674,14 @@ Debes elegir la categoría más específica (hoja) para el siguiente producto:
 
 Producto: {nombre_producto}
 
-A continuación tienes la lista de categorías disponibles (ID y ruta jerárquica). Elige UNA.
+A continuación tienes la lista de categorías disponibles (ID y ruta jerárquica).
+Elige UNA.
 
 {categorias_texto}
 
 Instrucciones:
 - Analiza el nombre del producto y selecciona la categoría que mejor se ajuste.
 - Responde ÚNICAMENTE con el ID de la categoría (solo números), sin texto adicional.
-
 ID de la categoría elegida:"""
         try:
             respuesta = self._llamar_deepseek(prompt)
@@ -761,7 +732,7 @@ class ProcesadorProductos:
     
     def _extraer_palabras_clave(self, texto):
         texto_norm = normalizar_texto(texto)
-        stopwords = {'de', 'la', 'el', 'los', 'las', 'y', 'a', 'en', 'con', 'para', 'por', 'del', 'al', 'una', 'un', 'unas', 'unos', 'e', 'o', 'u', 'que', 'es', 'son', 'fue', 'ser', 'como', 'mas', 'pero', 'sin', 'sobre', 'entre', 'hasta', 'desde', 'durante', 'mediante', 'vs', 'versus', 'edicion', 'edicion', 'version', 'modelo', 'color', 'tamano', 'tipo', 'marca', 'serie', 'generico', 'generica', 'con', 'para', 'por', 'sin'}
+        stopwords = {'de', 'la', 'el', 'los', 'las', 'y', 'a', 'en', 'con', 'para', 'por', 'del', 'al', 'una', 'un', 'unas', 'unos', 'e', 'o', 'u', 'que', 'es', 'son', 'fue', 'ser', 'como', 'mas', 'pero', 'sin', 'sobre', 'entre', 'hasta', 'desde', 'durante', 'mediante', 'vs', 'versus', 'edicion', 'version', 'modelo', 'color', 'tamano', 'tipo', 'marca', 'serie', 'generico', 'generica'}
         palabras = re.findall(r'\b[a-z]+\b', texto_norm)
         return [p for p in palabras if p not in stopwords and len(p) > 2]
     
@@ -793,39 +764,49 @@ class ProcesadorProductos:
                 self.callback_final(False, "No hay productos válidos en el Excel.")
                 return
             
-            # Obtener el árbol de categorías (una vez para todos los productos)
+            # Obtener el árbol de categorías
             _, _, hojas = self.falabella.obtener_arbol_categorias()
             
-            for idx, row in df_validas.iterrows():
+            # USO DE ITETUPLES PARA MEJORAR EL RENDIMIENTO
+            for row in df_validas.itertuples(index=True):
+                # Se convierte a diccionario para mantener compatibilidad fluida con .get()
+                row_dict = row._asdict()
+                idx = row.Index
+
                 if self.detener:
                     self.log("⛔ Proceso detenido por el usuario.")
                     break
                 
-                sku_original = row['SKU']
+                sku_original = str(row_dict.get('SKU', ''))
                 if not sku_original.isdigit():
                     self.log(f"⚠️ El SKU '{sku_original}' no es numérico. Puede causar errores en algunos campos.")
                 
-                nombre = row['Nombre']
-                marca = row.get('Marca', 'Generica')
-                modelo = row.get('Modelo', 'GEN')
-                precio = row.get('Precio', '0')
-                precio_oferta = row.get('Precio_Oferta', '')
-                stock = row.get('Stock', '0').replace(".0", "")
-                fecha_ini = row.get('Fecha_Inicio', '').split(" ")[0] if row.get('Fecha_Inicio') else ''
-                fecha_fin = row.get('Fecha_Fin', '').split(" ")[0] if row.get('Fecha_Fin') else ''
-                urls_imagenes = self._procesar_urls_imagenes(row.get('URL_Imagen', ''))
+                nombre = str(row_dict.get('Nombre', ''))
+                marca = row_dict.get('Marca', 'Generica') if row_dict.get('Marca') else 'Generica'
+                modelo = row_dict.get('Modelo', 'GEN') if row_dict.get('Modelo') else 'GEN'
+                precio = str(row_dict.get('Precio', '0'))
+                precio_oferta = str(row_dict.get('Precio_Oferta', ''))
                 
-                caracteristicas = row.get('Características', '') if tiene_caracteristicas else ''
+                # CÁLCULO DE STOCK MÁS ROBUSTO
+                stock_raw = str(row_dict.get('Stock', '0'))
+                try:
+                    stock = str(int(float(stock_raw))) if stock_raw else '0'
+                except ValueError:
+                    stock = '0'
+
+                fecha_ini = str(row_dict.get('Fecha_Inicio', '')).split(" ")[0] if row_dict.get('Fecha_Inicio') else ''
+                fecha_fin = str(row_dict.get('Fecha_Fin', '')).split(" ")[0] if row_dict.get('Fecha_Fin') else ''
+                urls_imagenes = self._procesar_urls_imagenes(row_dict.get('URL_Imagen', ''))
+                
+                caracteristicas = str(row_dict.get('Características', '')) if tiene_caracteristicas else ''
                 
                 # ========== OBTENER CATEGORÍA ==========
                 self.log(f"🔍 Consultando categoría sugerida para: {nombre}")
                 cat_id_sugerida = self.falabella.obtener_categoria_sugerida(nombre)
                 
-                # Extraer palabras clave del nombre
                 palabras_clave = self._extraer_palabras_clave(nombre)
                 self.log(f"Palabras clave extraídas (normalizadas): {palabras_clave}")
                 
-                # Buscar candidatos en las hojas usando coincidencia flexible
                 candidatos = []
                 if palabras_clave:
                     for h in hojas:
@@ -833,15 +814,13 @@ class ProcesadorProductos:
                         if any(any(p in palabra_ruta for palabra_ruta in palabras_ruta) for p in palabras_clave) or any(p in h['nombre_norm'] for p in palabras_clave):
                             candidatos.append({'id': h['id'], 'ruta': h['ruta']})
                 
-                # Eliminar duplicados por ID
                 candidatos = list({c['id']: c for c in candidatos}.values())
                 
                 if candidatos:
                     self.log(f"Se encontraron {len(candidatos)} categorías candidatas.")
-                    # Mostrar candidatos para depuración
                     for c in candidatos:
                         self.log(f"  - {c['id']}: {c['ruta']}")
-                    # Usar DeepSeek para elegir la mejor
+                    
                     cat_id = self.ia.elegir_categoria(nombre, candidatos)
                     if not cat_id:
                         self.log("⚠️ La IA no pudo elegir. Se usará sugerencia de la API.")
@@ -859,7 +838,6 @@ class ProcesadorProductos:
                 self.log(f"\n--- Procesando {sku_original}: {nombre} (Cat: {cat_id}) ---")
                 self.callback_progreso(idx, total_validas)
                 
-                # Obtener reglas de categoría (con caché)
                 if cat_id not in self.cache_reglas:
                     self.log(f"📡 Consultando reglas para categoría {cat_id} (GetCategoryAttributes + GetContentScore)...")
                     self.cache_reglas[cat_id] = self.falabella.obtener_todas_reglas(cat_id)
@@ -876,26 +854,22 @@ class ProcesadorProductos:
                 else:
                     self.log("ℹ️ Esta categoría no tiene atributos especiales.")
                 
-                # Generar atributos con DeepSeek (pasando cat_id para posibles fallbacks)
                 atributos_xml = ""
                 if reglas:
-                    self.log("🧠 Generando atributos técnicos con DeepSeek...")
+                    self.log("🧠 Generando atributos técnicos con DeepSeek (vía JSON)...")
                     atributos_xml = self.ia.generar_atributos(nombre, marca, cat_id, reglas, caracteristicas, self.prompt_adicional)
                     if atributos_xml:
                         self.log(f"✅ Atributos generados. XML:\n{atributos_xml}")
                     else:
                         self.log("⚠️ No se pudieron generar atributos.")
                 
-                # Generar descripción
                 self.log("✍️ Generando descripción comercial con modelo AIDA...")
                 desc_html = self.ia.generar_descripcion(nombre, caracteristicas, self.prompt_adicional)
                 
-                # Armar XML de oferta
                 xml_oferta = ""
                 if precio_oferta and precio_oferta.lower() != 'nan' and fecha_ini and fecha_fin:
                     xml_oferta = f"<SpecialPrice>{precio_oferta}</SpecialPrice><SpecialFromDate>{fecha_ini}</SpecialFromDate><SpecialToDate>{fecha_fin}</SpecialToDate>"
                 
-                # Construir XML completo
                 xml_create = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Request>
     <Product>
@@ -932,7 +906,6 @@ class ProcesadorProductos:
     </Product>
 </Request>"""
                 
-                # Enviar a Falabella
                 self.log("📦 Enviando producto a Falabella...")
                 try:
                     respuesta_xml = self.falabella.enviar_producto(xml_create)
@@ -949,7 +922,6 @@ class ProcesadorProductos:
                 except Exception as e:
                     self.log(f"❌ Error al crear producto: {e}")
                 
-                # Subir imágenes
                 if urls_imagenes:
                     self.log("🖼️ Subiendo imágenes...")
                     try:
